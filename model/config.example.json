@@ -4,5 +4,13 @@
   "api_key_env": "DEEPSEEK_API_KEY",
   "timeout_seconds": 600,
   "max_retries": 20,
-  "max_calls": 1000
+  "max_calls": 1000,
+  "request_options": {
+    "max_tokens": 8192
+  },
+  "inference_profiles": {
+    "default": {
+      "reasoning_effort": "low"
+    }
+  }
 }

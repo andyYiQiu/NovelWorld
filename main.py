@@ -1,112 +1,269 @@
-"""从小说 repository 的 JSON 目录或公开 SQLite 库模拟事件，生成独立叙述版本。"""
+"""入口。每条线只使用已提交的模拟状态。无指纹、无续跑、无文件锁、无账本。"""
 import argparse
-import asyncio
 import json
-import sqlite3
 import sys
+from copy import deepcopy
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from common.NovelRestoreConfig import NovelRestoreConfig
+from model.ModelClient import ModelClient, ModelResponseError, ask
+from inputs.repository import load, targets
+from simulation.state import State
+from simulation.world import initialize, schedule, resolve, assess, assets
+from simulation.character import act, interpret, current
+from simulation.contracts import Alternative, Selection
+from narration.narrator import narrate
 
-from common.NovelRestoreConfig import NovelRestoreConfig, NovelRestoreNarrativeConfig
-from storage.NovelRestoreStorage import NovelRestoreStorage
+
+def progress(message):
+    print(message, flush=True)
+
+
+def failure(error):
+    print(f"实验环节停止：{error}", flush=True)
+    return {"status": "request_failed" if isinstance(error, ModelResponseError) else "invalid_delivery", "reason": str(error)}
+
+
+def parallel(people, fn):
+    if not people:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(8, len(people))) as pool:
+        return dict(zip(people, pool.map(fn, people)))
+
+
+def finish_batch(client, repo, gid, batch, state, plan, actions, recalls, goals, history, repairs):
+    outcome, after = resolve(client, repo, state, plan, actions)
+    row = dict(group=gid, batch=batch, plan=plan.model_dump(), attempts=actions,
+               actual=outcome.model_dump(mode="json"), recalls=recalls,
+               time_window=[state.world["story_seconds"], after["story_seconds"]])
+    recipients = sorted(plan.views.keys() | {p for p, obs in outcome.observations.items() if obs})
+    experiences = {p: dict(group=gid, batch=batch, perception=plan.views.get(p, []),
+                           own_attempt=actions.get(p), observations=outcome.observations.get(p, []),
+                           recall=recalls[p]["delivered"] if p in recalls else [])
+                   for p in recipients}
+    perspectives = parallel(recipients, lambda p: interpret(client, state.subjective[p], experiences[p]))
+    row["participant_experience"] = {p: {
+        "name": state.subjective[p]["name"], "perceived": experiences[p]["perception"],
+        "understood_before": state.subjective[p]["current"],
+        "decision_understanding": (actions[p]["understanding"] if p in actions and p not in plan.continuations else None),
+        "recalled": experiences[p]["recall"],
+        "recall_sources": [[e["group"], e["batch"]] for e in recalls.get(p, {}).get("originals", [])],
+        "interpreted_after": perspectives[p]} for p in recipients}
+    verdict = assess(client, goals, history, row, state.world, after,
+                     assets_used={"personal_preconditions": {p: current(state.subjective[p]) for p in recipients}})
+    return outcome, after, row, experiences, perspectives, verdict
+
+
+def simulate_group(cfg, client, repo, gid, state, directory, prefix, alternative, initial_plan=None):
+    group = repo["groups"][gid]
+    goals = targets(group)
+    history = [r for r in state.history if r["group"] == gid]
+    checkpoints = {len(history): deepcopy(state)} if prefix else {}
+    for batch in range(len(history) + 1, cfg.max_batches + 1):
+        print(f"{directory.name} {gid} 第{batch}/{cfg.max_batches}批", flush=True)
+        try:
+            plan = initial_plan or schedule(client, repo, group, state, cfg.max_batches - batch + 1, alternative)
+            initial_plan = None
+            alternative = None
+            if not plan.views and plan.environment is None:
+                state.progress.setdefault(gid, {}).update(status="no_opportunity", batch=batch, reason=plan.rationale)
+                break
+
+            def choose(p):
+                if p in plan.continuations:
+                    return state.ongoing[p]["authorization"], None
+                result = act(client, state.subjective[p], plan.views[p], plan.recall_limits.get(p),
+                             state.world["characters"][p])
+                print(f"  【{state.subjective[p]['name']} 行动】{result[0]['detail']}", flush=True)
+                return result
+            progress(f"{gid} 第{batch}批｜调度已批准，行动人物 {list(plan.views)}，续行 {plan.continuations}")
+            print(f"  【世界安排】{plan.rationale}", flush=True)
+            for p, facts in plan.views.items():
+                print(f"    · {state.subjective[p]['name']} 可感知：{('；'.join(facts)) if facts else '（无）'}", flush=True)
+            if plan.environment:
+                print(f"    · 环境措施：{plan.environment}", flush=True)
+            choices = parallel(list(plan.views), choose)
+            actions = {p: a for p, (a, _) in choices.items()}
+            recalls = {p: r for p, (_, r) in choices.items() if r is not None}
+            outcome, after, row, experiences, perspectives, verdict = finish_batch(
+                client, repo, gid, batch, state, plan, actions, recalls, goals, history,
+                getattr(cfg, "content_repairs", 1))
+            print(f"  【本批经过】{outcome.summary}", flush=True)
+            recipients = sorted(experiences)
+        except (ValueError, ModelResponseError) as exc:
+            state.progress.setdefault(gid, {}).update(batch=batch, **failure(exc))
+            break
+        state.world = after
+        for p, result in outcome.executions.items():
+            if result.status == "ongoing":
+                state.ongoing[p] = dict(authorization=actions[p], progress=result.actual,
+                                        origin=state.ongoing[p]["origin"] if p in plan.continuations else [gid, batch])
+            else:
+                state.ongoing.pop(p, None)
+        for p in recipients:
+            state.subjective[p]["current"] = perspectives[p]
+            state.subjective[p]["history"].append({**experiences[p], "interpretation": perspectives[p]})
+        row["assessment"] = verdict.model_dump()
+        history.append(row)
+        state.history.append(row)
+        done = all(f.met is True for f in verdict.goals.values())
+        state.progress[gid] = dict(status="achieved" if done else "incomplete", batch=batch,
+                                   goals=row["assessment"]["goals"])
+        if done:
+            state.drafts[gid] = [{**r["actual"], "batch": r["batch"], "time_window": r["time_window"],
+                                  "personal_perspectives": r["participant_experience"]} for r in history]
+        state.save(directory)
+        print(f"{gid} 第{batch}批已提交；目标满足 {sum(f.met is True for f in verdict.goals.values())}/{len(verdict.goals)}", flush=True)
+        for key, finding in verdict.goals.items():
+            progress(f"  目标 {key}｜{'满足' if finding.met is True else '未满足' if finding.met is False else '证据不足'}｜{finding.reason}")
+        if done:
+            progress(f"{gid} 已验收，组草稿已冻结")
+            break
+        if prefix and batch < cfg.max_batches:
+            checkpoints[batch] = deepcopy(state)
+    state.save(directory)
+    return checkpoints
+
+
+def run(cfg):
+    if type(cfg.max_batches) is not int or not 1 <= cfg.max_batches <= 20:
+        raise ValueError("每组批数须在1至20之间")
+    capacity = getattr(cfg, "extra_branches", 0)
+    if type(capacity) is not int or capacity < 0:
+        raise ValueError("追加尝试次数须为非负整数")
+    repairs = getattr(cfg, "content_repairs", 1)
+    if type(repairs) is not int or repairs not in (0, 1):
+        raise ValueError("本批交付最多一次内容修正")
+    if type(getattr(cfg, "explore_at_entry", False)) is not bool:
+        raise ValueError("explore_at_entry须为布尔值")
+    root = Path(cfg.run_directory).resolve()
+    source_path = Path(cfg.repository).resolve()
+    if root.is_relative_to(source_path):
+        raise ValueError("实验输出须位于 repository 之外")
+    repo = load(cfg.repository)
+    state = State(repo["groups"][repo["group_ids"][0]]["state_before"],
+                  [v["setting_id"] for v in repo["worlds"]["settings"] if v["kind"] == "organization"])
+    client = ModelClient(cfg.model)
+    root.mkdir(parents=True, exist_ok=False)
+    return execute(cfg, client, repo, state, root, capacity)
+
+
+def execute(cfg, client, repo, state, root, capacity):
+    progress(f"初始化｜共 {len(repo['roles'])} 人，{len(repo['group_ids'])} 个事件组；每组最多 {cfg.max_batches} 批")
+    try:
+        initialize(client, repo, state)
+    except (ValueError, ModelResponseError) as exc:
+        state.progress["opening"] = failure(exc)
+        state.save(root)
+        return 2
+    print("  ── 起点档案 ──", flush=True)
+    for p, subj in state.subjective.items():
+        known = '；'.join(subj['known_at_start']) if subj['known_at_start'] else '（无）'
+        print(f"  【{subj['name']} 起点已知】{known}", flush=True)
+    print("  ── 初始主观 ──", flush=True)
+    for p, subj in state.subjective.items():
+        cur = subj['current'] or {}
+        goals = '；'.join(cur.get('personal_goals', [])) or '无'
+        intent = '；'.join(cur.get('intentions', [])) or '无'
+        needs = '；'.join(cur.get('needs', [])) or '无'
+        print(f"  【{subj['name']}】目标：{goals}｜意图：{intent}｜需求：{needs}", flush=True)
+    state.save(root)
+    completed = {}
+    pending = [(state, root, 0, None)]
+    created = 0
+    while pending:
+        state, directory, start, alternative = pending.pop()
+        directory.mkdir(parents=True, exist_ok=True)
+        state.save(directory)
+        if alternative is not None:
+            (directory / "branch.json").write_text(json.dumps(alternative, ensure_ascii=False, indent=2), encoding="utf-8")
+        for index in range(start, len(repo["group_ids"])):
+            gid = repo["group_ids"][index]
+            progress(f"事件组 {index + 1}/{len(repo['group_ids'])} · {gid}｜开始，分支 {directory.name}")
+            entry_mode = getattr(cfg, "explore_at_entry", False)
+            can_branch = created < capacity
+            entry = can_branch and entry_mode and alternative is None
+            initial_plan = None
+            if entry:
+                try:
+                    group = repo["groups"][gid]
+                    initial_plan = schedule(client, repo, group, state, cfg.max_batches)
+                    choice = ask(client, "只依据组入口实际条件提出与原安排实质不同的另一种机会；无适当替代填null。前缀为0。",
+                                 {"state": state.world, "personal": {p: current(v) for p, v in state.subjective.items()},
+                                  "original_opportunity": initial_plan.model_dump(), "assets": assets(repo),
+                                  "goals": targets(group)}, Alternative)
+                    if choice.opportunity and choice.prefix_batches != 0:
+                        raise ValueError("组入口只能从第零批另开分支")
+                except (ValueError, ModelResponseError) as exc:
+                    state.progress[gid] = failure(exc)
+                    state.save(directory)
+                    break
+                if choice.opportunity:
+                    created += 1
+                    pending.append((deepcopy(state), root / f"line-{created}", index, {**choice.model_dump(),
+                                    "group": gid, "parent": str(directory.relative_to(root)), "mode": "entry"}))
+            checkpoints = simulate_group(cfg, client, repo, gid, state, directory, created < capacity, alternative, initial_plan)
+            alternative = None
+            if gid in state.drafts:
+                continue
+            if created < capacity and state.progress[gid]["status"] == "incomplete":
+                try:
+                    choice = ask(client, "本组合法但额度用尽。诊断失效原因，选择一个已提交前缀及不同机会；无路可走则填null。",
+                                 {"goals": targets(repo["groups"][gid]), "available_prefixes": sorted(checkpoints),
+                                  "failed_attempt": [r for r in state.history if r["group"] == gid]}, Alternative)
+                    if choice.opportunity and choice.prefix_batches not in checkpoints:
+                        raise ValueError("探索引用的前缀不在本次可选的已提交断点中")
+                    if choice.opportunity:
+                        created += 1
+                        pending.append((checkpoints[choice.prefix_batches], root / f"line-{created}", index,
+                                        {**choice.model_dump(), "group": gid, "parent": str(directory.relative_to(root)), "mode": "exhausted"}))
+                except (ValueError, ModelResponseError) as exc:
+                    state.progress[gid]["exploration_issue"] = failure(exc)
+                    state.save(directory)
+            break
+        else:
+            completed[str(directory.relative_to(root))] = (state.drafts, state.progress, state.world.get("relationships"))
+    if not completed:
+        return 2
+    request = getattr(cfg, "writing_request", "")
+    selected = next(iter(completed))
+    try:
+        if len(completed) > 1:
+            decision = ask(client, "只在完整合格线中选取最适合创作要求的一条，考虑人物选择、因果连贯与文学表现空间。",
+                           {"writing_request": request, "lines": {k: v[0] for k, v in completed.items()}}, Selection)
+            if decision.line not in completed:
+                raise ValueError("只能选择完整合格线")
+            selected = decision.line
+        drafts, group_progress, line_relationships = completed[selected]
+        story = narrate(client, drafts, request, assets=assets(repo), relationships=line_relationships, style=getattr(cfg, "writing_style", ""))
+    except (ValueError, ModelResponseError) as exc:
+        (root / "evaluation.json").write_text(json.dumps({"eligible_lines": list(completed), **failure(exc)},
+                                                         ensure_ascii=False, indent=2), encoding="utf-8")
+        return 2
+    story_path = root / "story.md"
+    if story_path.exists() and story_path.read_text(encoding="utf-8") != story:
+        raise ValueError("已存在不同的正文，保留原文件")
+    temporary = root / "story.tmp"
+    temporary.write_text(story, encoding="utf-8")
+    temporary.replace(story_path)
+    evaluation = root / "evaluation.tmp"
+    evaluation.write_text(json.dumps({"selected_line": selected, "groups": group_progress},
+                                     ensure_ascii=False, indent=2), encoding="utf-8")
+    evaluation.replace(root / "evaluation.json")
+    progress(f"实验完成｜小说已保存到 {story_path}")
+    return 0
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    initialize = commands.add_parser("init", help="从一本书的 JSON 目录或 SQLite 库初始化运行空间")
-    initialize.add_argument("--config", required=True, help="JSON 配置文件；相对路径以配置目录为基准")
-    status = commands.add_parser("status", help="只读查看运行状态，不恢复或请求模型")
-    status.add_argument("--run-directory", required=True)
-    status.add_argument("--version", help="只读查看指定叙述版本")
-    summarize = commands.add_parser("summarize", help="按需整理指定已冻结组的人物历史；不推进模拟")
-    summarize.add_argument("--run-directory", required=True)
-    summarize.add_argument("--group-id", required=True)
-    run = commands.add_parser("run", help="新建运行并模拟至事件组草稿时间轴")
-    run.add_argument("--config", required=True)
-    run.add_argument("--narrative-config", help="模拟完成后创建并生成指定叙述版本")
-    resume = commands.add_parser("resume", help="继续已有模拟、叙述版本或重试文件导出")
-    resume.add_argument("--run-directory", required=True)
-    resume.add_argument("--version", help="继续指定叙述版本；省略时继续模拟")
-    resume.add_argument("--retry-unknown", action="store_true",
-                        help="显式重试模拟中尚无回执或已知连接未建立的请求；保留费用账目与已完成任务，不重演整轮")
-    narrate = commands.add_parser("narrate", help="从完整模拟草稿新建叙述版本")
-    narrate.add_argument("--run-directory", required=True)
-    narrate.add_argument("--config", required=True)
-    retry = commands.add_parser("retry", help="从指定事件组入口复制新运行；保留旧现场，不调用模型")
-    retry.add_argument("--run-directory", required=True)
-    retry.add_argument("--new-run-directory", required=True)
-    retry.add_argument("--group-id", required=True)
-    retry.add_argument("--preserve-progress", action="store_true", help="保留当前组已提交的行动，从下一轮继续；不重演整组")
-    fork = commands.add_parser("fork", help="从已有节点入口的已提交历史建立一棵新实验树")
-    fork.add_argument("--run-directory", required=True, help="已有运行目录")
-    fork.add_argument("--config", required=True, help="新实验的模拟配置")
-    fork.add_argument("--node", required=True, help="从来源运行已保存的该节点入口另开实验")
-    for command in (run, resume, narrate, summarize):
-        command.add_argument("--progress", action="store_true", help="向终端实时显示步骤、请求及回执用量；不输出模型正文")
-    args = parser.parse_args(argv)
-    from storage.NovelRestoreLog import NovelRestoreLog
-    NovelRestoreLog.progress = getattr(args, "progress", False)
+    ap = argparse.ArgumentParser(description="NovelWorld 科研模拟")
+    ap.add_argument("--config", required=True)
+    args = ap.parse_args(argv)
     try:
-        if args.command in ("fork", "retry"):
-            if args.command == "fork":
-                result = NovelRestoreStorage.fork_experiment(args.run_directory, NovelRestoreConfig.load(args.config), node_id=args.node)
-            else:
-                result = NovelRestoreStorage.retry_group(args.run_directory, args.new_run_directory, args.group_id,
-                                                         preserve_progress=args.preserve_progress)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
-        if args.command in ("run", "resume", "narrate", "summarize"):
-            from workflows.NovelRestoreWorkflow import NovelRestoreWorkflow
-            from common.Runtime import JobFailed
-            from model.ModelClient import ModelResponseError
-            try:
-                if args.command == "summarize":
-                    code, result = asyncio.run(NovelRestoreWorkflow.summarize(args.run_directory, args.group_id))
-                elif args.command == "narrate":
-                    code, result = asyncio.run(NovelRestoreWorkflow.narrate(
-                        args.run_directory, config=NovelRestoreNarrativeConfig.load(args.config)))
-                elif args.command == "resume" and args.version:
-                    if args.retry_unknown:
-                        raise ValueError("--retry-unknown 仅用于模拟续跑，不用于叙述版本")
-                    code, result = asyncio.run(NovelRestoreWorkflow.narrate(args.run_directory, version_id=args.version))
-                else:
-                    config = NovelRestoreConfig.load(args.config) if args.command == "run" else None
-                    narrative = (NovelRestoreNarrativeConfig.load(args.narrative_config)
-                                 if config is not None and not config.stop_after_group and args.narrative_config else None)
-                    if narrative is not None:
-                        NovelRestoreWorkflow.execution_inputs(narrative)
-                    code, result = asyncio.run(NovelRestoreWorkflow.run(
-                        config=config, directory=args.run_directory if args.command == "resume" else None,
-                        retry_unknown=args.command == "resume" and args.retry_unknown))
-                    if narrative is not None and (result["progress"]["stage"] == "simulation_complete" or any(
-                            leaf["stage"] == "simulation_complete" for leaf in result.get("leaves", []))):
-                        story_code, story = asyncio.run(NovelRestoreWorkflow.narrate(config.run_directory, config=narrative))
-                        result = {"simulation": result, "narrative": story} if "leaves" in result else story
-                        code = code or story_code
-            except (JobFailed, ModelResponseError) as error:
-                print(f"main.py: {error}", file=sys.stderr)
-                return 1
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return code
-        storage = (NovelRestoreStorage.create(NovelRestoreConfig.load(args.config)) if args.command == "init"
-                   else NovelRestoreStorage(args.run_directory, readonly=True))
-        with storage:
-            from workflows.NovelRestoreBranches import branch_layout, tree_status
-            if args.command == "status" and args.version and branch_layout(storage):
-                from workflows.NovelRestoreSelection import selection_status
-                result = selection_status(storage, args.version)
-                if result is None:
-                    raise ValueError(f"没有这个叙述择线版本：{args.version}")
-            elif args.command == "status" and args.version:
-                result = storage.narrative_status(args.version)
-            elif storage.config.max_timelines > 1 or storage.config.branch_plan:
-                result = tree_status(storage.directory)
-            else:
-                result = storage.status()
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-    except (OSError, ValueError, sqlite3.Error) as error:
-        print(f"main.py: {error}", file=sys.stderr)
+        cfg = NovelRestoreConfig.load(args.config)
+        return run(cfg)
+    except (OSError, ValueError, KeyError) as error:
+        print(f"实验启动或读取失败：{error}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
