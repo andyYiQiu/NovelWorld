@@ -38,8 +38,8 @@ FILE_MODELS = {k: v for k, v in LEGACY_FILE_MODELS.items()
 FILE_MODELS.update({'sequence': Sequence, 'state-before': GroupSnapshot, 'group': GroupTask})
 
 
-def reference_after(start, raw_delta, organizations=()):
-    state = State(start, organizations)
+def reference_after(start, raw_delta, organizations=(), locations=None):
+    state = State(start, organizations, locations)
     changes = []
     for section, (_, key, identifier, _) in KINDS.items():
         for row in raw_delta[key]:
@@ -50,7 +50,7 @@ def reference_after(start, raw_delta, organizations=()):
     return state.resulting_world(changes)
 
 
-def validate_group_chain(sequence, snapshots, tasks, organizations=()):
+def validate_group_chain(sequence, snapshots, tasks, organizations=(), locations=None):
     """校验独立解析的数据并回放；不推断20批语义可完成性、不修改输入。"""
     sequence = Sequence.model_validate(sequence)
     ids = [row.group_id for row in sequence.groups]
@@ -66,7 +66,7 @@ def validate_group_chain(sequence, snapshots, tasks, organizations=()):
         if snapshot.group_id != identity or task.group_id != identity:
             raise ValueError(f'{identity}: 快照或任务的事件组归属不匹配')
         raw = snapshot.model_dump(mode='json')
-        state = State(raw).world
+        state = State(raw, organizations, locations).world
         state["relationships"] = sorted(state["relationships"], key=lambda r:tuple(r[k] for k in REL))
         if previous is not None and state != previous:
             raise ValueError(f'{identity}: 入口快照不等于前组参考出口；不得隐式重置状态')
@@ -79,6 +79,6 @@ def validate_group_chain(sequence, snapshots, tasks, organizations=()):
                 if person.role_code in people:
                     raise ValueError(f'{identity}: 同组重复参与者 {person.role_code}')
                 people.add(person.role_code)
-        previous = reference_after(raw, tasks[identity]["state_changes"], organizations)
+        previous = reference_after(raw, tasks[identity]["state_changes"], organizations, locations)
         previous["relationships"] = sorted(previous["relationships"], key=lambda r:tuple(r[k] for k in REL))
     return previous

@@ -134,15 +134,21 @@ def load(repo_dir):
     snapshots = {g:row["state_before"] for g,row in repo["groups"].items()}
     tasks = {g:{"group_id":g,"events":row["events"],"state_changes":row["state_changes"]} for g,row in repo["groups"].items()}
     organizations = [v["setting_id"] for v in repo["worlds"]["settings"] if v["kind"] == "organization"]
-    validate_group_chain(seq, snapshots, tasks, organizations)
+    validate_group_chain(seq, snapshots, tasks, organizations, places)
     return repo
 
 
 def targets(group):
-    goals = {e["task_id"]: {"event": e["todo"], "required_results": e["required_results"]}
-             for e in group["events"]}
-    if len(goals) != len(group["events"]):
-        raise ValueError("重复事件编号会吞掉本组验收目标")
+    goals = {}
+    for event in group["events"]:
+        task = event["task_id"]
+        required = event["required_results"]
+        for i, result in enumerate(required or [None], 1):
+            key = task if len(required) <= 1 else f"{task}/{i}"
+            if key in goals:
+                raise ValueError("重复事件编号会吞掉本组验收目标")
+            goals[key] = {"event": event["todo"] if i == 1 else f"同 {task}/1",
+                          "required_results": [result] if result else []}
     for section, changes in group["state_changes"].items():
         for n, change in enumerate(changes, 1):
             goals[f"{section}/{n}"] = {**change, "after_values": {

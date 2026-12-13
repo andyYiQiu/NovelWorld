@@ -5,7 +5,6 @@
 !/main.py
 !/requirements.txt
 !/configs/example/simulation.json
-!/configs/example/narrative.json
 !/model/config.example.json
 !/agents/**/*.py
 !/common/**/*.py

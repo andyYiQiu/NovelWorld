@@ -5,6 +5,5 @@
   "max_batches": 20,
   "content_repairs": 1,
   "extra_branches": 0,
-  "explore_at_entry": false,
-  "writing_request": ""
+  "explore_at_entry": false
 }

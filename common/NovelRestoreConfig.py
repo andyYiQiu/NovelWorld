@@ -14,8 +14,6 @@ class NovelRestoreConfig:
     content_repairs: int = 1
     extra_branches: int = 0
     explore_at_entry: bool = False
-    writing_request: str = ""
-    writing_style: str = ""
     model: dict = field(default_factory=dict)
 
     @classmethod
@@ -40,8 +38,6 @@ class NovelRestoreConfig:
                 problems.append(key)
         if type(raw.get("explore_at_entry", False)) is not bool:
             problems.append("explore_at_entry")
-        if not isinstance(raw.get("writing_request", ""), str):
-            problems.append("writing_request")
         if "concurrency" in raw:
             problems.append("concurrency")  # this entry point does not accept this legacy override
         if problems:
@@ -55,7 +51,5 @@ class NovelRestoreConfig:
             content_repairs=raw.get("content_repairs", 1),
             extra_branches=raw.get("extra_branches", 0),
             explore_at_entry=raw.get("explore_at_entry", False),
-            writing_request=raw.get("writing_request", ""),
-            writing_style=raw.get("writing_style", ""),
             model=model_cfg,
         )
